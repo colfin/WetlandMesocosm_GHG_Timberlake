@@ -941,7 +941,7 @@ q2_tbl <- data.frame(
 q2_tbl
 ```
 
-## PERMANOVA
+## PERMANOVA and betadisper
 
 Permutational multivariate analysis of variance (PERMANOVA):
 ```{r pooled PERMANOVA, all gene sets}
@@ -963,6 +963,33 @@ adonis_pooled_additive <- lapply(pooled, function(x) {
 })
 adonis_pooled_additive
 ```
+
+```{r permdisp}
+# betadisper() takes a dist object and ONE grouping factor, so test Hist and Treat separately
+set.seed(2689)
+disper_out <- lapply(pooled, function(x) {
+  list(
+    Hist  = betadisper(x$BC, group = factor(x$design$Hist)),
+    Treat = betadisper(x$BC, group = factor(x$design$Treat))
+  )
+})
+
+# Permutation test of homogeneity of dispersions
+perm_test <- lapply(disper_out, function(d) {
+  lapply(d, permutest, permutations = 9999)
+})
+perm_test # Insignificant dispersion + significant PERMANOVA suggests a true location effect
+
+# Visualize dispersion
+for (gs in names(disper_out)) {
+  for (term in names(disper_out[[gs]])) {
+    plot(disper_out[[gs]][[term]], main = paste(gs, "-", term))
+    boxplot(disper_out[[gs]][[term]], main = paste(gs, "-", term))
+  }
+}
+```
+
+
 
 ## PCoA
 
@@ -1040,7 +1067,8 @@ ggarrange(plotlist = lapply(names(pooled), \(g) plot_pooled_pcoa(g, "Cumulative"
           ncol = 2, nrow = 4, common.legend = TRUE, legend = "right")
 ```
 
-DSR, FeR, FeOx (and meth just to see)
+### Core PCoA plots and envfit
+
 ```{r DSR PCoA}
 pcoa_DSR_pts <- data.frame(pooled$Dissim_SO4_red$pcoa$points[, 1:2], pooled$Dissim_SO4_red$design) |>
   mutate(History = factor(recode(Hist, d = "Dry", w = "Wet"), levels = c("Dry", "Wet")),
@@ -1348,9 +1376,56 @@ pcoa_FeOx <- ggplot(pcoa_FeOx_pts, aes(x = X1, y = X2, shape = History, colour =
 pcoa_FeOx
 ```
 
-### Mantel tests
+### PCoA1 Regression and Univariate Matrix Regression
 
-#### Overall comparisons
+```{r PCoA1 regression and MRM}
+# Same sample order and CH4 variable as the envfit/ordisurf above (env_list$Cumulative)
+ch4_vec <- env_list$Cumulative[rownames(pooled$meth$pcoa$points), "f0_CH4_cum"]
+ch4_dist <- dist(ch4_vec)
+
+# AICc computed by hand (avoids loading MuMIn); k counts the residual variance
+aicc <- function(fit) {
+  k <- length(coef(fit)) + 1
+  n <- nobs(fit)
+  AIC(fit) + 2 * k * (k + 1) / (n - k - 1)
+}
+
+modules <- c(meth = "meth", DSR = "Dissim_SO4_red", FeR = "FeReduction", FeOx = "FeOxidation")
+
+set.seed(6291)
+compare_modules <- lapply(names(modules), function(nm) {
+  mod <- modules[[nm]]
+  df <- data.frame(ch4 = ch4_vec, pcoa1 = pooled[[mod]]$pcoa$points[, 1])
+  fit <- lm(ch4 ~ pcoa1, data = df)
+
+  # Leave-one-out cross-validation
+  loocv_preds <- sapply(seq_len(nrow(df)), \(i) {
+    predict(lm(ch4 ~ pcoa1, data = df[-i, ]), newdata = df[i, , drop = FALSE])
+  })
+
+  # Full-matrix MRM on the Bray-Curtis distances
+  mrm_fit <- ecodist::MRM(ch4_dist ~ as.dist(pooled[[mod]]$BC), nperm = 9999)
+
+  data.frame(
+    Module      = nm,
+    PCoA1_R2    = summary(fit)$r.squared,
+    PCoA1_AdjR2 = summary(fit)$adj.r.squared,
+    PCoA1_p     = summary(fit)$coefficients["pcoa1", "Pr(>|t|)"],
+    AICc        = aicc(fit),
+    LOOCV_RMSE  = sqrt(mean((df$ch4 - loocv_preds)^2)),
+    MRM_R2      = mrm_fit$r.squared[["R2"]],
+    MRM_p       = mrm_fit$r.squared[["pval"]]
+  )
+}) |>
+  bind_rows() |>
+  mutate(delta_AICc = AICc - min(AICc)) |>
+  arrange(delta_AICc)
+
+compare_modules
+```
+
+
+## Mantel tests
 
 ```{r Mantel heatmap figure (overall comparisons)}
 # List of distance matrices
